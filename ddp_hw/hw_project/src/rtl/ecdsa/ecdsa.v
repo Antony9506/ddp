@@ -1,4 +1,10 @@
-//a basic example about how to interact with your interface
+// ecdsa.v - version 2
+//
+// Changes compared to v1:
+//   - LOAD_M: the modulus is sent once and stays in register m
+//   - MONTMUL: A and B arrive together in ONE 1024-bit DMA block
+//   => 2 DMA transfers per multiplication instead of 4
+//   - no operand counter and no address multiplexer any more
 module ecdsa (
     input  wire          clk,
     input  wire          resetn,
@@ -23,29 +29,31 @@ module ecdsa (
     input  wire          dma_error
   );
 
- 
- 
+  // ==========================================
   // Control and Status Registers (CSR)
- 
+  // ==========================================
+  //
+  // rin0[0]    = start
+  // rin0[11:8] = opcode: 0 = MONTMUL, 1 = LOAD_M
+  // rin1       = address of the input block
+  //                MONTMUL: A in bits [376:0], B in bits [888:512]
+  //                LOAD_M : M in bits [376:0]
+  // rin2       = address of the result block (MONTMUL only)
+  //
+  // rout0      = status: bit 0 done, bit 1 idle, bit 2 dma_error, bits [7:4] state
+  // rout1      = clock cycles from start to done
 
-  // rin0[0] = start command
-  // rin0[11:8] = opcode (for later use)
-  wire cmd_start = rin0[0];
+  wire       cmd_start  = rin0[0];
+  wire [3:0] cmd_opcode = rin0[11:8];
 
-  // rin1 = address of A
-  // rin2 = address of B
-  // rin3 = address of M
-  // rin4 = address for result
+  localparam [3:0]
+    OP_MONTMUL = 4'd0,
+    OP_LOAD_M  = 4'd1;
 
-  // rout0 = status
-  // rout1 = cycle counter (later)
-  
-  
-  
-  // FSM States
-  // Our Montgomery multiplier needs three operands: A, B and M.
 
-  //Instead of making separate FSM states for each one, we reuse the same DMA-read states three times.
+  // ==========================================
+  // FSM States (same 8 states as v1)
+  // ==========================================
 
   localparam [3:0]
     S_IDLE       = 4'd0,
@@ -57,22 +65,19 @@ module ecdsa (
     S_TX_WAIT    = 4'd6,
     S_DONE       = 4'd7;
 
-  reg [3:0] state = S_IDLE;
+  reg [3:0] state = 4'd0;
   reg [3:0] next_state;
-  
-    // Operand counter:
-  // 0 = A, 1 = B, 2 = M
-  reg [1:0] cnt;
 
-  wire last_operand = (cnt == 2'd2);
+  // Opcode stored at the start, so the FSM doesn't depend on rin0 during the operation
+  reg [3:0] opcode;
 
   // Completion signal from Montgomery multiplier
   wire mont_done;
 
 
- 
+  // ==========================================
   // FSM Next-State Logic
-  
+  // ==========================================
 
   always @(*) begin
 
@@ -87,7 +92,7 @@ module ecdsa (
           next_state = S_RX;
       end
 
-      // Request DMA read
+      // Request DMA read (one block)
       S_RX: begin
         if (!dma_idle)
           next_state = S_RX_WAIT;
@@ -96,10 +101,10 @@ module ecdsa (
       // Wait for DMA read completion
       S_RX_WAIT: begin
         if (dma_done) begin
-          if (last_operand)
-            next_state = S_MONT_START;
+          if (opcode == OP_LOAD_M)
+            next_state = S_DONE;         // M is stored, nothing to compute
           else
-            next_state = S_RX;
+            next_state = S_MONT_START;   // A and B arrived together in one block
         end
       end
 
@@ -141,80 +146,72 @@ module ecdsa (
 
 
   // FSM State Register
-
-
   always @(posedge clk) begin
     if (!resetn)
       state <= S_IDLE;
     else
       state <= next_state;
   end
-  
-  
-  // Operand counter update
-  always @(posedge clk) begin
-      if (!resetn || state == S_IDLE)
-          cnt <= 2'd0;
 
-      else if (state == S_RX_WAIT &&
-               dma_done &&
-               !last_operand)
-          cnt <= cnt + 2'd1;
+
+  // Opcode register: loaded on the edge where IDLE goes to RX
+  always @(posedge clk) begin
+    if (!resetn)
+      opcode <= OP_MONTMUL;
+    else if (state == S_IDLE && cmd_start)
+      opcode <= cmd_opcode;
   end
 
-  
-  
+
   // ==========================================
   // DMA Start Signals
   // ==========================================
 
   always @(posedge clk) begin
-
     if (!resetn) begin
       dma_rx_start <= 1'b0;
       dma_tx_start <= 1'b0;
     end
-
     else begin
       dma_rx_start <= (state == S_RX);
       dma_tx_start <= (state == S_TX);
     end
-
   end
 
 
-  // DMA Address Selection
- 
+  // ==========================================
+  // DMA Addresses: one input block, one result block
+  // ==========================================
 
- // DMA Address Selection
-  assign dma_rx_address =
-      (cnt == 2'd0) ? rin1 :
-      (cnt == 2'd1) ? rin2 :
-                      rin3;
+  assign dma_rx_address = rin1;
+  assign dma_tx_address = rin2;
 
-  assign dma_tx_address = rin4;
-  
 
+  // ==========================================
   // Operand Registers
-
+  // ==========================================
 
   reg [376:0] a, b, m;
-//determines when the received DMA data should be stored in our operand registers (a, b, m)
+
+  // The received DMA data is only valid in the cycle where dma_done = 1
   wire capture = (state == S_RX_WAIT) && dma_done;
 
   always @(posedge clk) begin
-      if (capture) begin
-          case (cnt)
-              2'd0: a <= dma_rx_data[376:0];
-              2'd1: b <= dma_rx_data[376:0];
-              2'd2: m <= dma_rx_data[376:0];
-          endcase
+    if (capture) begin
+      if (opcode == OP_LOAD_M) begin
+        m <= dma_rx_data[376:0];         // M: stays until the next LOAD_M
       end
+      else begin
+        a <= dma_rx_data[376:0];         // A: words 0..11
+        b <= dma_rx_data[888:512];       // B: words 16..27
+      end
+    end
   end
 
- 
+
+  // ==========================================
   // Montgomery Multiplier
-  
+  // ==========================================
 
   wire mont_start = (state == S_MONT_START);
 
@@ -231,13 +228,8 @@ module ecdsa (
       .done   (mont_done)
   );
 
-
-
-
-
   // Montgomery result padded to 1024 bits
   assign dma_tx_data = {647'd0, mont_result};
-
 
 
   // ==========================================
@@ -256,25 +248,19 @@ module ecdsa (
       isStateDone
   };
 
-  
-  // counts the hardware clock cycles spent reading the operands, computing the multiplication and writing the result.
+  // Cycle counter: clock cycles from start until DONE
   reg [31:0] cycles;
 
   always @(posedge clk) begin
-      if (!resetn)
-          cycles <= 32'd0;
-      else if (state == S_IDLE && cmd_start)
-          cycles <= 32'd0;
-      else if (state != S_IDLE && state != S_DONE)
-          cycles <= cycles + 32'd1;
+    if (!resetn)
+      cycles <= 32'd0;
+    else if (state == S_IDLE && cmd_start)
+      cycles <= 32'd0;                    // new run: start again from 0
+    else if (state != S_IDLE && state != S_DONE)
+      cycles <= cycles + 32'd1;           // count while busy
   end
 
   assign rout1 = cycles;
-
-  
-  
-  
-  
   assign rout2 = 32'd0;
   assign rout3 = 32'd0;
   assign rout4 = 32'd0;
@@ -284,7 +270,5 @@ module ecdsa (
 
   // Display FSM state on board LEDs
   assign leds = state[3:0];
-
-
 
 endmodule
