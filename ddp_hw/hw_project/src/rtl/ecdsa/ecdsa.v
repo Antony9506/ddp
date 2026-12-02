@@ -1,3 +1,4 @@
+//a basic example about how to interact with your interface
 module ecdsa (
     input  wire          clk,
     input  wire          resetn,
@@ -22,139 +23,268 @@ module ecdsa (
     input  wire          dma_error
   );
 
-  // In this example three input registers are used.
-  // The first one is used for giving a command to FPGA.
-  // The others are for setting DMA input and output data addresses.
-  wire [31:0] command;
-  assign command        = rin0; // use rin0 as command
-  assign dma_rx_address = rin1; // use rin1 as input  data address
-  assign dma_tx_address = rin2; // use rin2 as output data address
+ 
+ 
+  // Control and Status Registers (CSR)
+ 
 
-  // Only one output register is used. It will the status of FPGA's execution.
-  wire [31:0] status;
-  assign rout0 = status; // use rout0 as status
-  assign rout1 = 32'b0;  // not used
-  assign rout2 = 32'b0;  // not used
-  assign rout3 = 32'b0;  // not used
-  assign rout4 = 32'b0;  // not used
-  assign rout5 = 32'b0;  // not used
-  assign rout6 = 32'b0;  // not used
-  assign rout7 = 32'b0;  // not used
+  // rin0[0] = start command
+  // rin0[11:8] = opcode (for later use)
+  wire cmd_start = rin0[0];
+
+  // rin1 = address of A
+  // rin2 = address of B
+  // rin3 = address of M
+  // rin4 = address for result
+
+  // rout0 = status
+  // rout1 = cycle counter (later)
+  
+  
+  
+  // FSM States
+  // Our Montgomery multiplier needs three operands: A, B and M.
+
+  //Instead of making separate FSM states for each one, we reuse the same DMA-read states three times.
+
+  localparam [3:0]
+    S_IDLE       = 4'd0,
+    S_RX         = 4'd1,
+    S_RX_WAIT    = 4'd2,
+    S_MONT_START = 4'd3,
+    S_MONT_WAIT  = 4'd4,
+    S_TX         = 4'd5,
+    S_TX_WAIT    = 4'd6,
+    S_DONE       = 4'd7;
+
+  reg [3:0] state = S_IDLE;
+  reg [3:0] next_state;
+  
+    // Operand counter:
+  // 0 = A, 1 = B, 2 = M
+  reg [1:0] cnt;
+
+  wire last_operand = (cnt == 2'd2);
+
+  // Completion signal from Montgomery multiplier
+  wire mont_done;
 
 
-  // In this example we have only one computation command.
-  wire isCmdComp = (command == 32'd1);
-  wire isCmdIdle = (command == 32'd0);
+ 
+  // FSM Next-State Logic
+  
 
+  always @(*) begin
 
-  // Define state machine's states
-  localparam
-    STATE_IDLE     = 3'd0,
-    STATE_RX       = 3'd1,
-    STATE_RX_WAIT  = 3'd2,
-    STATE_COMPUTE  = 3'd3,
-    STATE_TX       = 3'd4,
-    STATE_TX_WAIT  = 3'd5,
-    STATE_DONE     = 3'd6;
+    // By default, remain in current state
+    next_state = state;
 
-  // The state machine
-  reg [2:0] state = STATE_IDLE;
-  reg [2:0] next_state;
-
-  always@(*) begin
-    // defaults
-    next_state   <= STATE_IDLE;
-
-    // state defined logic
     case (state)
-      // Wait in IDLE state till a compute command
-      STATE_IDLE: begin
-        next_state <= (isCmdComp) ? STATE_RX : state;
+
+      // Wait for CPU start command
+      S_IDLE: begin
+        if (cmd_start)
+          next_state = S_RX;
       end
 
-      // Wait, if dma is not idle. Otherwise, start dma operation and go to
-      // next state to wait its completion.
-      STATE_RX: begin
-        next_state <= (~dma_idle) ? STATE_RX_WAIT : state;
+      // Request DMA read
+      S_RX: begin
+        if (!dma_idle)
+          next_state = S_RX_WAIT;
       end
 
-      // Wait the completion of dma.
-      STATE_RX_WAIT : begin
-        next_state <= (dma_done) ? STATE_COMPUTE : state;
+      // Wait for DMA read completion
+      S_RX_WAIT: begin
+        if (dma_done) begin
+          if (last_operand)
+            next_state = S_MONT_START;
+          else
+            next_state = S_RX;
+        end
       end
 
-      // A state for dummy computation for this example. Because this
-      // computation takes only single cycle, go to TX state immediately
-      STATE_COMPUTE : begin
-        next_state <= STATE_TX;
+      // Start Montgomery multiplication
+      S_MONT_START: begin
+        next_state = S_MONT_WAIT;
       end
 
-      // Wait, if dma is not idle. Otherwise, start dma operation and go to
-      // next state to wait its completion.
-      STATE_TX : begin
-        next_state <= (~dma_idle) ? STATE_TX_WAIT : state;
+      // Wait until multiplication is finished
+      S_MONT_WAIT: begin
+        if (mont_done)
+          next_state = S_TX;
       end
 
-      // Wait the completion of dma.
-      STATE_TX_WAIT : begin
-        next_state <= (dma_done) ? STATE_DONE : state;
+      // Request DMA write
+      S_TX: begin
+        if (!dma_idle)
+          next_state = S_TX_WAIT;
       end
 
-      // The command register might still be set to compute state. Hence, if
-      // we go back immediately to the IDLE state, another computation will
-      // start. We might go into a deadlock. So stay in this state, till CPU
-      // sets the command to idle. While FPGA is in this state, it will
-      // indicate the state with the status register, so that the CPU will know
-      // FPGA is done with computation and waiting for the idle command.
-      STATE_DONE : begin
-        next_state <= (isCmdIdle) ? STATE_IDLE : state;
+      // Wait for DMA write completion
+      S_TX_WAIT: begin
+        if (dma_done)
+          next_state = S_DONE;
+      end
+
+      // Wait for CPU to clear start
+      S_DONE: begin
+        if (!cmd_start)
+          next_state = S_IDLE;
+      end
+
+      default: begin
+        next_state = S_IDLE;
       end
 
     endcase
   end
 
-  always@(posedge clk) begin
-    dma_rx_start <= 1'b0;
-    dma_tx_start <= 1'b0;
-    case (state)
-      STATE_RX: dma_rx_start <= 1'b1;
-      STATE_TX: dma_tx_start <= 1'b1;
-    endcase
+
+  // FSM State Register
+
+
+  always @(posedge clk) begin
+    if (!resetn)
+      state <= S_IDLE;
+    else
+      state <= next_state;
+  end
+  
+  
+  // Operand counter update
+  always @(posedge clk) begin
+      if (!resetn || state == S_IDLE)
+          cnt <= 2'd0;
+
+      else if (state == S_RX_WAIT &&
+               dma_done &&
+               !last_operand)
+          cnt <= cnt + 2'd1;
   end
 
-  // Synchronous state transitions
-  always@(posedge clk)
-    state <= (~resetn) ? STATE_IDLE : next_state;
-
-
-  // Here is a register for the computation. Sample the dma data input in
-  // STATE_RX_WAIT. Update the data with a dummy operation in STATE_COMP.
-  // In this example, the dummy operation sets most-significant 32-bit to zeros.
-  // Use this register also for the data output.
   
-  // IMPORTANT!:
-  // In your design, we only use data-transfers of up to 377 bits.(You may change this if you want.)
-  // However, the underlying axi-stream that transfers the data uses a data size of 1024 bits.
-  // We suggest the following approach to handle this mismatch: 
-  // The testvector.py script generates all data and puts them in the LSBs. 
-  // All higher bits are padded with zeros.
-  // It is up to you to select these bits for correct usage.
-  // Similarly, you are responsible for sending the results back to SW by aligning them as you expect.
-  // In the waveform, you will still see the 1024 underlying bits from which the 377 MSB's are the ones that you are working with here!
-  // IMPORTANT!
   
-  reg [1023:0] r_data = 1024'h0;
-  always@(posedge clk)
-    case (state)
-      STATE_RX_WAIT : r_data <= (dma_done) ? dma_rx_data : r_data;
-      STATE_COMPUTE : r_data <= {32'h00000000, r_data[991:0]};
-    endcase
-  assign dma_tx_data = r_data;
+  // ==========================================
+  // DMA Start Signals
+  // ==========================================
+
+  always @(posedge clk) begin
+
+    if (!resetn) begin
+      dma_rx_start <= 1'b0;
+      dma_tx_start <= 1'b0;
+    end
+
+    else begin
+      dma_rx_start <= (state == S_RX);
+      dma_tx_start <= (state == S_TX);
+    end
+
+  end
 
 
-  // Status signals to the CPU
-  wire isStateIdle = (state == STATE_IDLE);
-  wire isStateDone = (state == STATE_DONE);
-  assign status = {29'b0, dma_error, isStateIdle, isStateDone};
+  // DMA Address Selection
+ 
+
+ // DMA Address Selection
+  assign dma_rx_address =
+      (cnt == 2'd0) ? rin1 :
+      (cnt == 2'd1) ? rin2 :
+                      rin3;
+
+  assign dma_tx_address = rin4;
+  
+
+  // Operand Registers
+
+
+  reg [376:0] a, b, m;
+//determines when the received DMA data should be stored in our operand registers (a, b, m)
+  wire capture = (state == S_RX_WAIT) && dma_done;
+
+  always @(posedge clk) begin
+      if (capture) begin
+          case (cnt)
+              2'd0: a <= dma_rx_data[376:0];
+              2'd1: b <= dma_rx_data[376:0];
+              2'd2: m <= dma_rx_data[376:0];
+          endcase
+      end
+  end
+
+ 
+  // Montgomery Multiplier
+  
+
+  wire mont_start = (state == S_MONT_START);
+
+  wire [376:0] mont_result;
+
+  montgomery u_mont (
+      .clk    (clk),
+      .resetn (resetn),
+      .start  (mont_start),
+      .in_a   (a),
+      .in_b   (b),
+      .in_m   (m),
+      .result (mont_result),
+      .done   (mont_done)
+  );
+
+
+
+
+
+  // Montgomery result padded to 1024 bits
+  assign dma_tx_data = {647'd0, mont_result};
+
+
+
+  // ==========================================
+  // Status Registers
+  // ==========================================
+
+  wire isStateIdle = (state == S_IDLE);
+  wire isStateDone = (state == S_DONE);
+
+  assign rout0 = {
+      24'd0,
+      state,
+      1'b0,
+      dma_error,
+      isStateIdle,
+      isStateDone
+  };
+
+  
+  // counts the hardware clock cycles spent reading the operands, computing the multiplication and writing the result.
+  reg [31:0] cycles;
+
+  always @(posedge clk) begin
+      if (!resetn)
+          cycles <= 32'd0;
+      else if (state == S_IDLE && cmd_start)
+          cycles <= 32'd0;
+      else if (state != S_IDLE && state != S_DONE)
+          cycles <= cycles + 32'd1;
+  end
+
+  assign rout1 = cycles;
+
+  
+  
+  
+  
+  assign rout2 = 32'd0;
+  assign rout3 = 32'd0;
+  assign rout4 = 32'd0;
+  assign rout5 = 32'd0;
+  assign rout6 = 32'd0;
+  assign rout7 = 32'd0;
+
+  // Display FSM state on board LEDs
+  assign leds = state[3:0];
+
+
 
 endmodule

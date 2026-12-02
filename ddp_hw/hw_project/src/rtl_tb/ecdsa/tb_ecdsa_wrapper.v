@@ -10,7 +10,7 @@ module tb_ecdsa_wrapper();
     
   reg           clk         ;
   reg           resetn      ;
-  wire          leds        ;
+  wire [3:0] leds;       
 
   reg  [16:0]   mem_addr    = 'b0 ;
   reg  [1023:0] mem_din     = 'b0 ;
@@ -147,7 +147,7 @@ module tb_ecdsa_wrapper();
   // Write to given address in memory
   task mem_write;
     input [  16:0] address;
-    input [1024:0] data;
+    input [1023:0] data;
     begin
       mem_addr <= address;
       mem_din  <= data;
@@ -171,45 +171,144 @@ module tb_ecdsa_wrapper();
     end
   endtask
 
-  // Byte Addresses of 32-bit input registers (SW to HW)
-  localparam  COMMAND = 0, // r0
-              RXADDR  = 4, // r1
-              TXADDR  = 8; // r2
-              
+  
+  // ==============================================
+  // CSR byte addresses
+  // ==============================================
+
+  localparam COMMAND = 0,    // rin0: start
+             A_ADDR  = 4,    // rin1: address of A
+             B_ADDR  = 8,    // rin2: address of B
+             M_ADDR  = 12,   // rin3: address of M
+             R_ADDR  = 16;   // rin4: result address
+
   // Byte Addresses of 32-bit output registers (HW to SW)
-  localparam STATUS = 0;   
+localparam STATUS = 0,   // rout0: status
+           CYCLES = 4;   // rout1: hardware cycle counter
 
-  // Byte Addresses of 1024-bit distant memory locations
-  localparam  MEM0_ADDR  = 16'h00,
-              MEM1_ADDR  = 16'h80;
 
-  reg [31:0] reg_status;
+  // ==============================================
+  // Memory addresses (128-byte aligned)
+  // ==============================================
+
+  localparam MEM_A = 16'h000,
+             MEM_B = 16'h080,
+             MEM_M = 16'h100,
+             MEM_R = 16'h180;
+
+
+  // ==============================================
+  // Test registers
+  // ==============================================
+
+ reg [31:0] reg_status;
+ reg [31:0] reg_cycles;
+
+  reg [376:0] in_a;
+  reg [376:0] in_b;
+  reg [376:0] in_m;
+  reg [376:0] expected;
+
+
+  // ==============================================
+  // Montgomery multiplication test
+  // ==============================================
 
   initial begin
 
-    #`LONG_WAIT
+    
+  // Test vector: seed 2026.2
+  
+  // Test vector: seed 2026.3
+  in_a = 377'h0fa0bdae6f8bad085ea03041459ba723239943e6e0b1d74660392d1d2d4cd69c31f930d476890846a52c7a817431f90;
 
-    mem_write(MEM0_ADDR, 1024'd1);
-    mem_write(MEM1_ADDR, 1024'd2);
+  in_b = 377'h0a5ff9fd4823b5678d29568c9c0e5dfc288d3d12b5ec13bac27b98d8e36e0bfb679163278e05d6ef6a8e254dd250c92;
 
-    reg_write(RXADDR, MEM0_ADDR);
-    reg_write(TXADDR, MEM1_ADDR);
+  in_m = 377'h10309f5f121448c0ea4058b29ed65b3a6c24c2fb86eab9a98eb39c3efc5f18bc712e3b404893d423d94dcab80269541;
+
+  expected = 377'h031d8702df0a2cfa1fdb9ab24052b1a069eb7b874729138b18c0a20dbb4b9ef2071e5537b142bf810bb02e78f6b4fca;
+
+
+
+    #`LONG_WAIT;
+
+
+    // STEP 1: Write operands into simulated memory
+
+    mem_write(MEM_A, {647'd0, in_a});
+    mem_write(MEM_B, {647'd0, in_b});
+    mem_write(MEM_M, {647'd0, in_m});
+    mem_write(MEM_R, 1024'd0);
+
+
+    // STEP 2: Configure DMA addresses through CSR
+
+    reg_write(A_ADDR, MEM_A);
+    reg_write(B_ADDR, MEM_B);
+    reg_write(M_ADDR, MEM_M);
+    reg_write(R_ADDR, MEM_R);
+
+
+    // STEP 3: Start hardware computation
 
     reg_write(COMMAND, 32'h00000001);
-    
-    // Poll Done Signal
+
+
+    // STEP 4: Wait for hardware completion
+
     reg_read(STATUS, reg_status);
-    while (reg_status[0]==1'b0)
-    begin
-      #`LONG_WAIT;
-      reg_read(STATUS, reg_status);
+
+    while (reg_status[0] !== 1'b1) begin
+        #`LONG_WAIT;
+        reg_read(STATUS, reg_status);
     end
-    
+    // Read hardware cycle counter
+    reg_read(CYCLES, reg_cycles);
+    $display("Hardware execution cycles = %0d", reg_cycles);
+
+
+    // STEP 5: Clear the start command
+
     reg_write(COMMAND, 32'h00000000);
 
-    mem_read(MEM1_ADDR);
+
+    // STEP 6: Read the result from memory
+
+    mem_read(MEM_R);
+
+
+    // STEP 7: Compare with expected result
+
+    if ((mem_dout[376:0] === expected) &&
+        (mem_dout[1023:377] === 647'd0)) begin
+
+        $display("==================================");
+        $display("PASS: Montgomery multiplication!");
+        $display("Result: %h", mem_dout[376:0]);
+        $display("==================================");
+
+    end
+    else begin
+
+        $display("==================================");
+        $display("FAIL: Montgomery multiplication!");
+        $display("Calculated: %h", mem_dout[376:0]);
+        $display("Expected:   %h", expected);
+        $display("==================================");
+
+        $fatal(1);
+    end
 
     $finish;
 
   end
+
+
+  // Timeout protection in case hardware gets stuck
+  initial begin
+      #200000;
+      $display("ERROR: Simulation timeout!");
+      $fatal(1);
+  end
+
 endmodule
