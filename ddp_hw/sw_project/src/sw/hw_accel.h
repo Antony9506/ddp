@@ -9,11 +9,13 @@
 #define STATUS_DONE   0x1u
 #define STATUS_IDLE   0x2u
 #define STATUS_ERROR  0x4u
+#define STATUS_M_VALID 0x8u   // set once the FPGA holds a modulus
 
-#define HW_OK             0
-#define HW_ERR_NOT_IDLE  -1
-#define HW_ERR_TIMEOUT   -2
-#define HW_ERR_DMA       -3
+#define HW_OK               0
+#define HW_ERR_NOT_IDLE    -1
+#define HW_ERR_TIMEOUT     -2
+#define HW_ERR_DMA         -3
+#define HW_ERR_NO_MODULUS  -4
 
 void hw_load_modulus(const uint32_t* m);
 

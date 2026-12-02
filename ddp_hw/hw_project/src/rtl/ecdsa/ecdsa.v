@@ -29,12 +29,14 @@ module ecdsa (
  
 
   // rin0[0] = start command
-  // rin0[11:8] = opcode (for later use)
-  wire cmd_start = rin0[0];
+  // rin0[11:8] = opcode: 0x0 = Montgomery multiply, 0x1 = load M
+  wire       cmd_start = rin0[0];
+  wire [3:0] opcode    = rin0[11:8];
+  wire       op_load_m = (opcode == 4'h1);
 
-  // rin1 = address of A
-  // rin2 = address of B
-  // rin3 = address of M
+  // rin1 = address of the packed A|B buffer (A = words 0..11, B = words 12..23)
+  // rin2 = unused
+  // rin3 = address of M (only read by the load-M command)
   // rin4 = address for result
 
   // rout0 = status
@@ -43,9 +45,9 @@ module ecdsa (
   
   
   // FSM States
-  // Our Montgomery multiplier needs three operands: A, B and M.
-
-  //Instead of making separate FSM states for each one, we reuse the same DMA-read states three times.
+  // Every command does exactly one DMA read:
+  //   multiply: the packed A|B buffer, then multiply and write the result
+  //   load M:   the modulus, stored in m until the next load-M (no multiply)
 
   localparam [3:0]
     S_IDLE       = 4'd0,
@@ -60,12 +62,6 @@ module ecdsa (
   reg [3:0] state = S_IDLE;
   reg [3:0] next_state;
   
-    // Operand counter:
-  // 0 = A, 1 = B, 2 = M
-  reg [1:0] cnt;
-
-  wire last_operand = (cnt == 2'd2);
-
   // Completion signal from Montgomery multiplier
   wire mont_done;
 
@@ -96,10 +92,10 @@ module ecdsa (
       // Wait for DMA read completion
       S_RX_WAIT: begin
         if (dma_done) begin
-          if (last_operand)
-            next_state = S_MONT_START;
+          if (op_load_m)
+            next_state = S_DONE;        // M stored, no multiplication
           else
-            next_state = S_RX;
+            next_state = S_MONT_START;
         end
       end
 
@@ -151,19 +147,6 @@ module ecdsa (
   end
   
   
-  // Operand counter update
-  always @(posedge clk) begin
-      if (!resetn || state == S_IDLE)
-          cnt <= 2'd0;
-
-      else if (state == S_RX_WAIT &&
-               dma_done &&
-               !last_operand)
-          cnt <= cnt + 2'd1;
-  end
-
-  
-  
   // ==========================================
   // DMA Start Signals
   // ==========================================
@@ -184,13 +167,7 @@ module ecdsa (
 
 
   // DMA Address Selection
- 
-
- // DMA Address Selection
-  assign dma_rx_address =
-      (cnt == 2'd0) ? rin1 :
-      (cnt == 2'd1) ? rin2 :
-                      rin3;
+  assign dma_rx_address = op_load_m ? rin3 : rin1;
 
   assign dma_tx_address = rin4;
   
@@ -199,17 +176,26 @@ module ecdsa (
 
 
   reg [376:0] a, b, m;
+  reg         m_valid;   // 1 once M has been loaded since reset
 //determines when the received DMA data should be stored in our operand registers (a, b, m)
   wire capture = (state == S_RX_WAIT) && dma_done;
 
   always @(posedge clk) begin
       if (capture) begin
-          case (cnt)
-              2'd0: a <= dma_rx_data[376:0];
-              2'd1: b <= dma_rx_data[376:0];
-              2'd2: m <= dma_rx_data[376:0];
-          endcase
+          if (op_load_m)
+              m <= dma_rx_data[376:0];
+          else begin
+              a <= dma_rx_data[376:0];      // words 0..11
+              b <= dma_rx_data[760:384];    // words 12..23
+          end
       end
+  end
+
+  always @(posedge clk) begin
+      if (!resetn)
+          m_valid <= 1'b0;
+      else if (capture && op_load_m)
+          m_valid <= 1'b1;
   end
 
  
@@ -250,7 +236,7 @@ module ecdsa (
   assign rout0 = {
       24'd0,
       state,
-      1'b0,
+      m_valid,      // bit 3
       dma_error,
       isStateIdle,
       isStateDone
